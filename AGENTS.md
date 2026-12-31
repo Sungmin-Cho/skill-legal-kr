@@ -46,7 +46,7 @@ legal-kr/
 ```
 
 `metadata.json`과 `stats.json`은 precedent-kr가 git으로 배포하지 않는다(`.gitignore`).
-`search_precedent.py`가 첫 실행 시와 저장소 HEAD가 바뀐 뒤 판례 frontmatter로 자동 생성하며, 이때 수 분이 걸릴 수 있다.
+`search_precedent.py`가 첫 실행 시와 저장소 HEAD가 바뀐 뒤 판례 frontmatter로 자동 생성하며, 이때 수 분이 걸릴 수 있다. 기존 로컬 생성 인덱스는 통계의 provenance/source_commit/total로 식별해 같은 HEAD라면 기존 항목을 보존하며 마이그레이션하고, 오래된 HEAD라면 재생성한다. 출처 확인이 안 되는 사용자 제공 인덱스는 덮어쓰지 않는다. 두 런타임의 동시 저장은 고유 임시 파일을 원자적으로 교체한다.
 
 정확한 데이터 규모는 고정값을 신뢰하지 말고 다음 명령으로 확인한다. `stats.json`이 없으면 판례 검색을 한 번 실행해 생성한다.
 

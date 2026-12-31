@@ -1,7 +1,11 @@
 """search_precedent.py 단위 테스트."""
 
 import json
+import os
+import subprocess
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import textwrap
 from pathlib import Path
 
@@ -217,3 +221,159 @@ def test_main_prints_empty_list_when_no_data(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["search_precedent.py", "--repo", str(tmp_path / "없음"), "--case", "1"])
     search_precedent.main()
     assert capsys.readouterr().out.strip() == "[]"
+
+# Regression tests for the existing locally-derived cache and simultaneous runtimes.
+
+def _legacy_index(repo, commit):
+    meta = search_precedent.build_metadata(str(repo))
+    # Existing installations can have additional metadata fields.
+    meta["100001"]["출처"] = "https://www.law.go.kr/LSW/precInfoP.do?precSeq=100001"
+    (repo / "metadata.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+    stats = {"source_commit": commit, "total": len(meta),
+             "provenance": "local Markdown frontmatter, derived index"}
+    (repo / "stats.json").write_text(json.dumps(stats), encoding="utf-8")
+    return meta
+
+
+def test_migrate_legacy_cache_then_refresh(fake_repo, monkeypatch):
+    original = _legacy_index(fake_repo, "old")
+    monkeypatch.setattr(search_precedent, "git_head", lambda _: "old")
+    with monkeypatch.context() as patch:
+        patch.setattr(search_precedent, "build_metadata", lambda _: pytest.fail("unnecessary rebuild"))
+        assert search_precedent.load_metadata(str(fake_repo)) == original
+    cache = json.loads((fake_repo / "metadata.json").read_text(encoding="utf-8"))
+    assert cache[search_precedent.INDEX_KEY]["head"] == "old"
+    assert cache["100001"] == original["100001"]
+    stats = json.loads((fake_repo / "stats.json").read_text(encoding="utf-8"))
+    assert stats["source_commit"] == stats["head"] == "old"
+    assert stats["by_court_grade"] == stats["법원등급"] == {"대법원": 1, "하급심": 1}
+    _case_file(fake_repo, "형사/대법원/new.md", "100003", "95도910", "군무이탈")
+    monkeypatch.setattr(search_precedent, "git_head", lambda _: "new")
+    assert "100003" in search_precedent.load_metadata(str(fake_repo))
+
+
+def test_already_stale_legacy_cache_rebuilds(fake_repo, monkeypatch):
+    _legacy_index(fake_repo, "old")
+    _case_file(fake_repo, "형사/대법원/new.md", "100003", "95도910", "군무이탈")
+    monkeypatch.setattr(search_precedent, "git_head", lambda _: "new")
+    assert "100003" in search_precedent.load_metadata(str(fake_repo))
+    assert json.loads((fake_repo / "metadata.json").read_text(encoding="utf-8"))[search_precedent.INDEX_KEY]["head"] == "new"
+
+
+def test_user_index_without_verified_provenance_is_untouched(fake_repo, monkeypatch):
+    p = fake_repo / "metadata.json"
+    p.write_text(json.dumps(METADATA), encoding="utf-8")
+    before = p.read_bytes()
+    (fake_repo / "stats.json").write_text(json.dumps({"source_commit": "old", "total": len(METADATA)}))
+    monkeypatch.setattr(search_precedent, "git_head", lambda _: "new")
+    assert search_precedent.load_metadata(str(fake_repo)) == METADATA
+    assert p.read_bytes() == before
+
+
+def test_parallel_writers_have_independent_temp_files(tmp_path, monkeypatch, capsys):
+    target = tmp_path / "metadata.json"
+    barrier = threading.Barrier(2)
+    original_replace = os.replace
+    sources = []
+
+    def replace_at_barrier(src, dest):
+        sources.append(Path(src))
+        barrier.wait(timeout=5)
+        original_replace(src, dest)
+
+    monkeypatch.setattr(search_precedent.os, "replace", replace_at_barrier)
+    payloads = [{"writer": i, "data": [i] * 1000} for i in range(2)]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(lambda payload: search_precedent.write_json(target, payload), payloads))
+    assert len(set(sources)) == 2
+    assert json.loads(target.read_text()) in payloads
+    assert not any(p.exists() for p in sources)
+    assert not capsys.readouterr().err
+
+
+def test_both_runtimes_concurrent_cold_search_and_real_head_refresh(fake_repo):
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(fake_repo), *args], text=True).strip()
+    git("init", "-q")
+    git("add", "형사")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture")
+    old_head = git("rev-parse", "HEAD")
+    root = Path(__file__).resolve().parents[1]
+    scripts = [root / runtime / "skills/legal-kr/scripts/search_precedent.py"
+               for runtime in (".agents", ".claude")]
+    assert scripts[0].read_bytes() == scripts[1].read_bytes()
+    args = [sys.executable, "-B"]
+    processes = [subprocess.Popen([*args, str(script), "--repo", str(fake_repo), "--case", "85도2674"],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                 for script in scripts]
+    for proc in processes:
+        out, err = proc.communicate(timeout=30)
+        assert proc.returncode == 0, err
+        assert "저장 실패" not in err
+        assert json.loads(out)[0]["id"] == "100001"
+    cache = fake_repo / "metadata.json"
+    stats = fake_repo / "stats.json"
+    assert json.loads(cache.read_text())[search_precedent.INDEX_KEY]["head"] == old_head
+    assert json.loads(stats.read_text())["total"] == 2
+    before = cache.stat().st_mtime_ns
+    for script in scripts:
+        for flag, query in (("--text", "군무기피"), ("--law", "군형법")):
+            out = subprocess.check_output([*args, str(script), "--repo", str(fake_repo), flag, query,
+                                           "--court", "대법원"], text=True)
+            assert [item["id"] for item in json.loads(out)] == ["100001"]
+    assert cache.stat().st_mtime_ns == before
+    _case_file(fake_repo, "형사/대법원/new.md", "100003", "95도910", "군무이탈")
+    git("add", "형사")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "new case")
+    new_head = git("rev-parse", "HEAD")
+    out = subprocess.check_output([*args, str(scripts[0]), "--repo", str(fake_repo), "--case", "95도910"],
+                                  text=True)
+    assert json.loads(out)[0]["id"] == "100003"
+    assert json.loads(cache.read_text())[search_precedent.INDEX_KEY]["head"] == new_head
+    assert json.loads(stats.read_text())["total"] == 3
+
+def test_quoted_title_round_trip(fake_repo):
+    title = '1. "인용문"\n2. ' + chr(92) + ' 경로'
+    fp = _case_file(fake_repo, "형사/대법원/escaped.md", "100003", "95도910",
+                    json.dumps(title, ensure_ascii=False))
+    assert search_precedent.parse_frontmatter(fp)["사건명"] == title
+    fp = _case_file(fake_repo, "형사/대법원/single.md", "100004", "95도911", "'인용''문'")
+    assert search_precedent.parse_frontmatter(fp)["사건명"] == "인용'문"
+
+
+def test_marked_cache_repairs_missing_stats(fake_repo, monkeypatch):
+    monkeypatch.setattr(search_precedent, "git_head", lambda _: "old")
+    original = search_precedent.load_metadata(str(fake_repo))
+    stats = fake_repo / "stats.json"
+    stats.unlink()
+    monkeypatch.setattr(search_precedent, "build_metadata", lambda _: pytest.fail("unnecessary rebuild"))
+    assert search_precedent.load_metadata(str(fake_repo)) == original
+    assert json.loads(stats.read_text())["head"] == "old"
+
+
+def test_head_changes_during_build(fake_repo, monkeypatch):
+    states = iter(["old", "new", "new", "new"])
+    monkeypatch.setattr(search_precedent, "git_head", lambda _: next(states))
+    assert len(search_precedent.load_metadata(str(fake_repo))) == 2
+    assert json.loads((fake_repo / "metadata.json").read_text())[search_precedent.INDEX_KEY]["head"] == "new"
+
+
+def test_unavailable_head_does_not_overwrite_legacy(fake_repo, monkeypatch):
+    _legacy_index(fake_repo, "old")
+    p = fake_repo / "metadata.json"
+    before = p.read_bytes()
+    monkeypatch.setattr(search_precedent, "git_head", lambda _: None)
+    assert search_precedent.load_metadata(str(fake_repo)) == {}
+    assert p.read_bytes() == before
+
+def test_failed_replace_keeps_old_file_and_cleans_temp(tmp_path, monkeypatch, capsys):
+    target = tmp_path / "metadata.json"
+    target.write_text('{"old": true}', encoding="utf-8")
+    before = target.read_bytes()
+    def denied(*args):
+        raise PermissionError("fixture denied")
+    monkeypatch.setattr(search_precedent.os, "replace", denied)
+    assert not search_precedent.write_json(target, {"new": True})
+    assert target.read_bytes() == before
+    assert list(tmp_path.iterdir()) == [target]
+    assert "저장 실패" in capsys.readouterr().err
