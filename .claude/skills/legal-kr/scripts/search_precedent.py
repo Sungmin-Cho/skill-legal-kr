@@ -7,6 +7,8 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 DEFAULT_REPO = os.environ.get(
@@ -15,14 +17,200 @@ DEFAULT_REPO = os.environ.get(
 )
 
 
-def load_metadata(repo_path: str) -> dict:
-    """metadata.json을 로딩한다."""
-    meta_path = Path(repo_path) / "metadata.json"
-    if not meta_path.exists():
-        print(f"metadata.json not found: {meta_path}", file=sys.stderr)
+INDEX_KEY = "__index__"  # 자동 생성 인덱스의 메타 정보 (판례 항목이 아님)
+LEGACY_PROVENANCE = "local Markdown frontmatter, derived index"
+FRONTMATTER_KEYS = ("판례일련번호", "사건번호", "사건명", "법원명", "법원등급", "사건종류", "출처", "선고일자")
+
+
+def git_head(repo_path: str) -> str | None:
+    """저장소의 현재 git HEAD 커밋을 반환한다. git 저장소가 아니면 None."""
+    try:
+        proc = subprocess.run(["git", "-C", str(repo_path), "rev-parse", "HEAD"],
+                              capture_output=True, text=True, timeout=10)
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.strip() or None
+
+
+def parse_frontmatter(filepath: Path) -> dict:
+    """판례 파일의 YAML frontmatter에서 검색에 필요한 키만 읽는다 (표준 라이브러리만 사용)."""
+    try:
+        with open(filepath, encoding="utf-8", errors="replace") as f:
+            if f.readline().strip() != "---":
+                return {}
+            data = {}
+            for line in f:
+                line = line.rstrip("\n")
+                if line.strip() == "---":
+                    break
+                key, sep, value = line.partition(":")
+                key = key.strip()
+                if not sep or key not in FRONTMATTER_KEYS:
+                    continue
+                value = value.strip()
+                if len(value) >= 2 and value[0] == value[-1]:
+                    if value[0] == '"':
+                        # Corpus double-quoted scalars use JSON-compatible escapes.
+                        try:
+                            value = json.loads(value)
+                        except ValueError:
+                            value = value[1:-1]
+                    elif value[0] == "'":
+                        value = value[1:-1].replace("''", "'")
+                data[key] = value
+            return data
+    except (FileNotFoundError, PermissionError, IsADirectoryError):
         return {}
-    with open(meta_path, encoding="utf-8") as f:
-        return json.load(f)
+
+
+def build_metadata(repo_path: str) -> dict:
+    """판례 파일의 frontmatter를 읽어 metadata 인덱스를 만든다.
+    반환 형식: {판례일련번호: {사건명, 사건번호, 선고일자, 법원명, 사건종류, path}}
+    path는 저장소 기준 상대 경로이며 OS와 무관하게 '/'로 구분한다.
+    """
+    root = Path(repo_path)
+    files = [fp for fp in root.glob("*/*/*.md") if ".git" not in fp.parts]
+    # 파일 12만여 개를 여는 I/O가 대부분이므로 스레드로 병렬 처리한다.
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        parsed = pool.map(parse_frontmatter, files, chunksize=256)
+        pairs = list(zip(files, parsed))
+    metadata = {}
+    for fp, fm in pairs:
+        if not fm:
+            continue
+        rel = fp.relative_to(root).as_posix()
+        entry_id = fm.get("판례일련번호") or rel
+        metadata[entry_id] = {
+            "판례일련번호": fm.get("판례일련번호", ""),
+            "법원등급": fm.get("법원등급", ""),
+            "출처": fm.get("출처", ""),
+            "사건명": fm.get("사건명", ""),
+            "사건번호": fm.get("사건번호", ""),
+            "선고일자": fm.get("선고일자", ""),
+            "법원명": fm.get("법원명", ""),
+            "사건종류": fm.get("사건종류", "") or fp.parts[-3],
+            "path": rel,
+        }
+    return metadata
+
+
+def build_stats(metadata: dict) -> dict:
+    """metadata 인덱스로 데이터 규모 통계를 만든다."""
+    by_type, by_level = {}, {}
+    for entry in metadata.values():
+        parts = entry.get("path", "").split("/")
+        by_type[entry.get("사건종류", "")] = by_type.get(entry.get("사건종류", ""), 0) + 1
+        level = parts[1] if len(parts) > 2 else ""
+        by_level[level] = by_level.get(level, 0) + 1
+    return {"total": len(metadata), "사건종류": by_type, "법원등급": by_level}
+
+
+def write_json(path: Path, data) -> bool:
+    """같은 디렉터리의 고유 임시 파일을 원자적으로 교체한다."""
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
+                                         dir=path.parent, prefix=f".{path.name}.",
+                                         suffix=".tmp", delete=False) as f:
+            tmp = Path(f.name)
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp, path)
+        return True
+    except OSError as e:
+        print(f"{path.name} 저장 실패(검색은 계속): {e}", file=sys.stderr)
+        return False
+    finally:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def read_json_dict(path: Path) -> dict | None:
+    try:
+        with path.open(encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def ensure_stats(path: Path, metadata: dict, head: str | None, stats: dict | None) -> None:
+    """별도 파일의 저장 실패나 중단은 다음 검색에서 복구한다."""
+    if (stats is not None and "head" in stats and stats["head"] == head
+            and stats.get("total") == len(metadata)
+            and isinstance(stats.get("사건종류"), dict)
+            and isinstance(stats.get("법원등급"), dict)):
+        return
+    counts = build_stats(metadata)
+    # Preserve verified legacy fields when migrating; rebuild canonical stats otherwise.
+    previous = stats if (stats and stats.get("provenance") == LEGACY_PROVENANCE
+                         and stats.get("source_commit") == head
+                         and stats.get("total") == len(metadata)) else {}
+    write_json(path, {**previous, **counts, "head": head, "source_commit": head,
+                      "provenance": LEGACY_PROVENANCE, "by_type": counts["사건종류"],
+                      "by_court_grade": counts["법원등급"]})
+
+
+def load_metadata(repo_path: str) -> dict:
+    """자동 인덱스는 HEAD로 검증하고, 출처 불명의 수동 인덱스는 보존한다.
+
+    기존 로컬 생성본은 stats.json의 provenance/source_commit/total로 구분한다.
+    같은 HEAD의 완전한 생성본은 데이터를 보존한 채 마커만 추가하고,
+    오래된 생성본은 판례 파일에서 재생성한다.
+    """
+    root = Path(repo_path)
+    if not root.is_dir():
+        print(f"precedent-kr 저장소를 찾을 수 없습니다: {repo_path}", file=sys.stderr)
+        return {}
+    meta_path, stats_path = root / "metadata.json", root / "stats.json"
+    # pull이 인덱스 생성과 겹치면 새로운 HEAD에서 한 번 더 시도한다.
+    for _ in range(2):
+        head = git_head(repo_path)
+        data = read_json_dict(meta_path)
+        stats = read_json_dict(stats_path)
+        if data is not None:
+            marked = INDEX_KEY in data
+            index = data.pop(INDEX_KEY, None)
+            if not marked:
+                if not stats or stats.get("provenance") != LEGACY_PROVENANCE:
+                    return data  # 출처 표식이 없는 사용자 제공 파일은 그대로 둔다.
+                source_head = stats.get("source_commit")
+                if head is None and source_head:
+                    print("Git HEAD 확인 실패: 기존 인덱스는 변경하지 않습니다.", file=sys.stderr)
+                    return {}
+                if head is not None and source_head == head and stats.get("total") == len(data):
+                    if git_head(repo_path) != head:
+                        continue
+                    # 검증된 같은 커밋의 기존 항목과 추가 필드는 그대로 유지한다.
+                    if write_json(meta_path, {INDEX_KEY: {"head": head}, **data}):
+                        ensure_stats(stats_path, data, head, stats)
+                    return data
+            elif isinstance(index, dict) and "head" in index:
+                if head is None and index["head"] is not None:
+                    print("Git HEAD 확인 실패: 기존 인덱스는 변경하지 않습니다.", file=sys.stderr)
+                    return {}
+                if index["head"] == head:
+                    if git_head(repo_path) != head:
+                        continue
+                    ensure_stats(stats_path, data, head, stats)
+                    return data
+        print("metadata.json 인덱스를 판례 파일에서 생성합니다 (저장소 갱신 후 최초 1회, 수 분 소요)...",
+              file=sys.stderr)
+        metadata = build_metadata(repo_path)
+        if git_head(repo_path) != head:
+            continue
+        if not metadata:
+            print(f"판례 파일을 찾지 못했습니다: {repo_path}", file=sys.stderr)
+            return {}
+        if write_json(meta_path, {INDEX_KEY: {"head": head}, **metadata}):
+            ensure_stats(stats_path, metadata, head, stats)
+        return metadata
+    print("저장소 HEAD가 검색 중 변경되었습니다. 갱신 완료 후 다시 검색하세요.", file=sys.stderr)
+    return {}
 
 
 def make_citation(entry: dict) -> str:
@@ -123,6 +311,14 @@ def search_by_case(metadata: dict, case_no: str) -> list:
     return results
 
 
+def relative_posix(fpath: str, repo_path: str) -> str | None:
+    """grep 결과 경로를 metadata의 path 형식(저장소 기준, '/' 구분)으로 바꾼다."""
+    try:
+        return Path(fpath).resolve().relative_to(Path(repo_path).resolve()).as_posix()
+    except ValueError:
+        return None
+
+
 def search_by_text(repo_path: str, metadata: dict, keyword: str,
                    case_type: str | None, court: str | None) -> list:
     """판례 본문(판시사항+판결요지+참조조문)에서 키워드를 검색한다."""
@@ -151,10 +347,8 @@ def search_by_text(repo_path: str, metadata: dict, keyword: str,
 
     results = []
     for fpath in matched_files:
-        fp = Path(fpath)
-        try:
-            rel = str(fp.relative_to(repo_path))
-        except ValueError:
+        rel = relative_posix(fpath, repo_path)
+        if rel is None:
             continue
         if rel in path_to_id:
             entry_id, entry = path_to_id[rel]
@@ -187,10 +381,8 @@ def search_by_law(repo_path: str, metadata: dict, law_name: str,
 
     results = []
     for fpath in matched_files:
-        fp = Path(fpath)
-        try:
-            rel = str(fp.relative_to(repo_path))
-        except ValueError:
+        rel = relative_posix(fpath, repo_path)
+        if rel is None:
             continue
         if rel not in path_to_id:
             continue
@@ -278,7 +470,7 @@ def main():
 
     metadata = load_metadata(args.repo)
     if not metadata:
-        print(json.dumps([]), ensure_ascii=False)
+        print(json.dumps([], ensure_ascii=False))
         return
 
     if args.case:
